@@ -23,7 +23,7 @@ The signer must be online on the chosen relay and allow `nip44_decrypt` for this
 
 ## Upgrading an older layout
 
-The current paths are `$WORKSPACE/.avault/{secrets.vault,nsec.enc,config.json,app.json}`. An older installation may use `avault.enc`, `nsec.enc`, `nip46.json` and an app pairing file elsewhere. Set `WORKSPACE` explicitly and back up the exact live files before migration. The auto-commit path stages only the four intended public/encrypted files; old flat-file removals require manual review and a separate commit. Keep the private app key ignored in the actual workspace repository anyway. Do not put an unencrypted nsec into the environment just to make `doctor` green.
+The current paths are `$WORKSPACE/.avault/{secrets.vault,nsec.enc,config.json,app.json}`. An older installation may use `avault.enc`, `nsec.enc`, `nip46.json` and an app pairing file elsewhere. Set `WORKSPACE` explicitly and back up the exact live files before migration. Auto-commit requires `$WORKSPACE/.avault/` itself to be a Git root with an upstream; it does not use or push the parent workspace repository. It commits only four intended public/encrypted files; old flat-file removals require manual review. Keep the private app key and pairing logs ignored in the vault repository and audit its history before the first push. A failed push warns but does not roll back the local vault write. Do not put an unencrypted nsec into the environment just to make `doctor` green.
 
 ## Socket permission or stale socket
 

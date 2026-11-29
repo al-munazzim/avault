@@ -6,6 +6,7 @@ import base64
 import os
 import subprocess
 import tempfile
+from argparse import Namespace
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch, MagicMock
@@ -427,20 +428,48 @@ class TestNip46Boot:
 
 
 def test_auto_commit_excludes_pairing_and_unrelated_staged_files(tmp_workspace, monkeypatch):
-    subprocess.run(["git", "init", "-q", str(tmp_workspace)], check=True)
-    for key, value in (("user.name", "Test"), ("user.email", "test@example.org")):
-        subprocess.run(["git", "config", key, value], cwd=tmp_workspace, check=True)
     avault.AVAULT_DIR.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "vault-backup", str(avault.AVAULT_DIR)], check=True)
+    for key, value in (("user.name", "Test"), ("user.email", "test@example.org")):
+        subprocess.run(["git", "config", key, value], cwd=avault.AVAULT_DIR, check=True)
+    remote = tmp_workspace / "backup.git"
+    subprocess.run(["git", "init", "--bare", "-q", "-b", "vault-backup", str(remote)], check=True)
+    subprocess.run(["git", "remote", "add", "backup", str(remote)], cwd=avault.AVAULT_DIR, check=True)
+    subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "initial"], cwd=avault.AVAULT_DIR, check=True)
+    subprocess.run(["git", "push", "-q", "-u", "backup", "vault-backup"], cwd=avault.AVAULT_DIR, check=True)
     for name in ("secrets.vault", "nsec.enc", "config.json", "secrets.central", "app.json"):
         (avault.AVAULT_DIR / name).write_text("test fixture")
-    (tmp_workspace / "unrelated.txt").write_text("pre-staged")
-    subprocess.run(["git", "add", "unrelated.txt"], cwd=tmp_workspace, check=True)
+    (avault.AVAULT_DIR / "unrelated.txt").write_text("pre-staged")
+    subprocess.run(["git", "add", "app.json", "unrelated.txt"], cwd=avault.AVAULT_DIR, check=True)
     avault._auto_commit()
     committed = subprocess.check_output(
-        ["git", "show", "--pretty=format:", "--name-only", "HEAD"], cwd=tmp_workspace, text=True
+        ["git", "show", "--pretty=format:", "--name-only", "HEAD"], cwd=avault.AVAULT_DIR, text=True
     ).splitlines()
-    assert committed == [".avault/config.json", ".avault/nsec.enc", ".avault/secrets.central", ".avault/secrets.vault"]
-    assert subprocess.check_output(["git", "diff", "--cached", "--name-only"], cwd=tmp_workspace, text=True).strip() == "unrelated.txt"
+    assert committed == ["config.json", "nsec.enc", "secrets.central", "secrets.vault"]
+    assert subprocess.check_output(["git", "diff", "--cached", "--name-only"], cwd=avault.AVAULT_DIR, text=True).splitlines() == ["app.json", "unrelated.txt"]
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=avault.AVAULT_DIR) == subprocess.check_output(
+        ["git", "rev-parse", "refs/heads/vault-backup"], cwd=remote
+    )
+
+
+def test_init_pushes_all_completed_vault_files(tmp_workspace, monkeypatch):
+    avault.AVAULT_DIR.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(avault.AVAULT_DIR)], check=True)
+    for key, value in (("user.name", "Test"), ("user.email", "test@example.org")):
+        subprocess.run(["git", "config", key, value], cwd=avault.AVAULT_DIR, check=True)
+    remote = tmp_workspace / "backup.git"
+    subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(remote)], check=True)
+    subprocess.run(["git", "remote", "add", "origin", str(remote)], cwd=avault.AVAULT_DIR, check=True)
+    subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "initial"], cwd=avault.AVAULT_DIR, check=True)
+    subprocess.run(["git", "push", "-q", "-u", "origin", "main"], cwd=avault.AVAULT_DIR, check=True)
+    owner, agent = avault.Keys.generate(), avault.Keys.generate()
+    monkeypatch.setattr(avault, "get_keys", lambda: agent)
+    monkeypatch.setattr(avault, "get_nsec_string", lambda: agent.secret_key().to_bech32())
+    avault.cmd_init(Namespace(owner_npub=owner.public_key().to_bech32(), agent_name="test-agent"))
+    names = subprocess.check_output(
+        ["git", "--git-dir", str(remote), "ls-tree", "--name-only", "-r", "main"], text=True
+    ).splitlines()
+    assert names == ["config.json", "nsec.enc", "secrets.central", "secrets.vault"]
 
 
 class TestDaemonRequests:
@@ -626,6 +655,20 @@ class TestProtocol:
 # --- Tests: cmd_doctor ---
 
 class TestDoctor:
+    def test_git_check_requires_a_separate_avault_repository(self, tmp_workspace, capsys):
+        subprocess.run(["git", "init", "-q", str(tmp_workspace)], check=True)
+        avault.AVAULT_DIR.mkdir()
+        avault.JSON_OUTPUT = True
+        with pytest.raises(SystemExit):
+            avault.cmd_doctor(Mock())
+        checks = json.loads(capsys.readouterr().out)["checks"]
+        assert next(c for c in checks if c["check"] == "git_repo")["ok"] is False
+        subprocess.run(["git", "init", "-q", str(avault.AVAULT_DIR)], check=True)
+        with pytest.raises(SystemExit):
+            avault.cmd_doctor(Mock())
+        checks = json.loads(capsys.readouterr().out)["checks"]
+        assert next(c for c in checks if c["check"] == "git_repo")["ok"] is True
+
     def test_doctor_checks_structure(self, tmp_workspace, capsys):
         """Doctor should check prerequisites and report."""
         avault.JSON_OUTPUT = True

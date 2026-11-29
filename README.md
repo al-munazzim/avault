@@ -227,13 +227,35 @@ The socket has mode `0600` — only the agent's user can connect.
 
 ### Auto-commit
 
-Every vault write (set/delete) re-encrypts the vault to disk. When `WORKSPACE`
-is a Git repository, auto-commit stages and commits only the encrypted vault,
-encrypted nsec, public config and encrypted central metadata. It does **not**
-stage `.avault/app.json` or previously staged unrelated files. Still add an
-ignore rule for the private pairing key in the *actual workspace repo*; this
-source repository's `.gitignore` does not cover another checkout. Review old
-flat-file deletions separately after migration before committing them.
+Every vault write (set/delete), completed `init`, and layout migration attempt
+to commit the encrypted vault, encrypted nsec, public config and encrypted
+central metadata in **`$WORKSPACE/.avault/` itself**. The parent `WORKSPACE`
+repository is never used. The push runs synchronously using the current
+branch's configured upstream (`git push`), not a hard-coded `origin/main`.
+The first push must set an upstream, for example `git push -u origin main`.
+Missing Git setup or a failed push emits a warning; the encrypted vault still
+saves locally. The program does not create a Git repo or a GitHub remote.
+
+Only the four named files are staged and committed. `.avault/app.json`,
+pairing logs, old layout files, backup folders, and unrelated staged changes
+are excluded. Configure the **vault repository's** `.gitignore` defensively:
+
+```gitignore
+*
+!.gitignore
+!secrets.vault
+!nsec.enc
+!secrets.central
+!config.json
+```
+
+Use a **private** remote. Audit the repository's *entire history* before its
+first push; `.gitignore` cannot remove a credential committed earlier. Review
+old flat-file deletions separately after migration. A Git backup of these
+four files does **not** back up the private NIP-46 app pairing needed for
+reconnecting without a fresh signer approval; protect that locally with a
+separate restricted backup. Restore and decrypt-test a backup before relying
+on it for recovery.
 
 ---
 
@@ -242,7 +264,7 @@ flat-file deletions separately after migration before committing them.
 | Threat | Protection |
 |--------|-----------|
 | Disk compromise | All secrets encrypted with NIP-44 (XChaCha20-Poly1305) |
-| Repo leak | Encrypted files can be versioned, but private `.avault/app.json` must be excluded in the actual workspace |
+| Repo leak | Only allowlisted files belong in a private vault repo; exclude `app.json`, pairing logs, and old history containing credentials |
 | Process memory dump | Secrets only in RAM while daemon runs; kill = wipe |
 | Unauthorized daemon start | Requires operator's NIP-46 signer approval each boot |
 | Socket hijack | Unix socket with mode 0600, local user only |

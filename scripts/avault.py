@@ -235,7 +235,8 @@ def save_central_manifest(vault: dict, keys: Keys, owner_pk: PublicKey) -> None:
     CENTRAL_FILE.write_text(encrypted + "\n")
 
 
-def save_vault(vault: dict, keys: Keys, owner_pk: PublicKey | None = None) -> None:
+def save_vault(vault: dict, keys: Keys, owner_pk: PublicKey | None = None,
+               auto_commit: bool = True) -> None:
     AVAULT_DIR.mkdir(parents=True, exist_ok=True)
     plaintext = json.dumps(vault, indent=2)
     encrypted = nip44_encrypt(
@@ -249,35 +250,55 @@ def save_vault(vault: dict, keys: Keys, owner_pk: PublicKey | None = None) -> No
             owner_pk = PublicKey.parse(config["owner_npub"])
     if owner_pk:
         save_central_manifest(vault, keys, owner_pk)
-    _auto_commit()
+    if auto_commit:
+        _auto_commit()
+
+
+def _vault_git_repo() -> bool:
+    """Require .avault itself to be the Git root, not merely inside a parent repo."""
+    try:
+        root = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], cwd=str(AVAULT_DIR),
+            capture_output=True, text=True, timeout=10,
+        )
+        return root.returncode == 0 and Path(root.stdout.strip()).resolve() == AVAULT_DIR.resolve()
+    except Exception:
+        return False
 
 
 def _auto_commit() -> None:
-    """Commit only public configuration and encrypted files, never pairing keys."""
+    """Commit allowlisted vault files in .avault's own repo and push its upstream."""
     try:
-        files = [str(path.relative_to(WORKSPACE)) for path in
+        if not _vault_git_repo():
+            print("avault Git backup skipped: .avault is not its own Git repository", file=sys.stderr)
+            return
+        files = [path.name for path in
                  (VAULT_FILE, NSEC_ENC_FILE, CONFIG_FILE, CENTRAL_FILE)
-                 if path.is_file() and not path.is_symlink()]
+                  if path.is_file() and not path.is_symlink()]
         if not files:
             return
         staged = subprocess.run(
             ["git", "add", "--", *files],
-            cwd=str(WORKSPACE), capture_output=True, timeout=10,
+            cwd=str(AVAULT_DIR), capture_output=True, timeout=10,
         )
         if staged.returncode != 0:
+            print("avault Git backup failed: could not stage allowlisted files", file=sys.stderr)
             return
         result = subprocess.run(
             ["git", "commit", "--only", "-m", "avault: vault updated", "--", *files],
-            cwd=str(WORKSPACE), capture_output=True, timeout=10,
+            cwd=str(AVAULT_DIR), capture_output=True, timeout=10,
         )
         if result.returncode == 0:
-            subprocess.Popen(
-                ["git", "push", "origin", "main"],
-                cwd=str(WORKSPACE),
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            pushed = subprocess.run(
+                ["git", "push"], cwd=str(AVAULT_DIR), capture_output=True,
+                timeout=60, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
             )
+            if pushed.returncode != 0:
+                print("avault Git backup failed: push to configured upstream failed", file=sys.stderr)
+        else:
+            print("avault Git backup skipped: no commit created", file=sys.stderr)
     except Exception:
-        pass  # non-fatal — vault is saved locally regardless
+        print("avault Git backup failed; vault remains saved locally", file=sys.stderr)
 
 
 def new_vault() -> dict:
@@ -894,7 +915,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     if VAULT_FILE.exists():
         print("secrets.vault already exists. Skipping vault creation.")
     else:
-        save_vault(new_vault(), keys, owner_pubkey)
+        save_vault(new_vault(), keys, owner_pubkey, auto_commit=False)
         print("secrets.vault created (empty vault)")
 
     # Write config.json
@@ -912,6 +933,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     vault = load_vault(keys) if VAULT_FILE.exists() else None
     save_central_manifest(vault or new_vault(), keys, owner_pubkey)
     print(f"secrets.central created")
+    _auto_commit()
 
     agent_npub = keys.public_key().to_bech32()
     print(f"\nAgent npub:  {agent_npub}")
@@ -1266,11 +1288,11 @@ def cmd_doctor(_args: argparse.Namespace) -> None:
         checks.append({"check": "daemon", "ok": False, "detail": "not running"})
 
     # 11. Git repo (for auto-commit)
-    git_ok = (WORKSPACE / ".git").is_dir()
+    git_ok = _vault_git_repo()
     checks.append({
         "check": "git_repo",
         "ok": git_ok,
-        "detail": "workspace is a git repo" if git_ok else "no .git — auto-commit won't work",
+        "detail": ".avault is its own git repo" if git_ok else ".avault needs its own git repo for auto-commit",
     })
 
     # Output
