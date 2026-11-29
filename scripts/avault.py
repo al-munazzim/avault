@@ -414,9 +414,11 @@ def daemon_running() -> bool:
     return SOCKET_PATH.exists()
 
 
-def daemon_request(req: dict, timeout: float = 5.0) -> dict:
+def daemon_request(req: dict, timeout: float | None = None) -> dict:
     """Send request to daemon and return response."""
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    if timeout is None:
+        timeout = 120.0 if req.get("cmd") in {"set", "delete"} else 5.0
     sock.settimeout(timeout)
     try:
         sock.connect(str(SOCKET_PATH))
@@ -1388,18 +1390,23 @@ def _read_owner_nsec(args) -> str:
     return nsec
 
 
+def _fleet_data_dir(repo: Path) -> Path:
+    """Accept both a standalone vault Git checkout and an older workspace."""
+    return repo if (repo / "config.json").is_file() else repo / ".avault"
+
+
 def cmd_fleet_audit(args: argparse.Namespace) -> None:
     """Decrypt secrets.central metadata with owner's nsec (no secret values)."""
     owner_keys = Keys.parse(_read_owner_nsec(args))
     repo = Path(args.repo).resolve()
-    avault_dir = repo / ".avault"
+    avault_dir = _fleet_data_dir(repo)
     config_file = avault_dir / "config.json"
     central_file = avault_dir / "secrets.central"
 
     if not config_file.exists():
-        sys.exit(f"No .avault/config.json in {repo}")
+        sys.exit(f"No config.json in {avault_dir}")
     if not central_file.exists():
-        sys.exit(f"No .avault/secrets.central in {repo}")
+        sys.exit(f"No secrets.central in {avault_dir}")
 
     config = json.loads(config_file.read_text())
     agent_pk = PublicKey.parse(config["agent_npub"])
@@ -1426,15 +1433,15 @@ def cmd_fleet_recover(args: argparse.Namespace) -> None:
     print("⚠️  WARNING: This outputs sensitive key material to stdout.", file=sys.stderr)
     owner_keys = Keys.parse(_read_owner_nsec(args))
     repo = Path(args.repo).resolve()
-    avault_dir = repo / ".avault"
+    avault_dir = _fleet_data_dir(repo)
     config_file = avault_dir / "config.json"
     nsec_enc_file = avault_dir / "nsec.enc"
     vault_file = avault_dir / "secrets.vault"
 
     if not config_file.exists():
-        sys.exit(f"No .avault/config.json in {repo}")
+        sys.exit(f"No config.json in {avault_dir}")
     if not nsec_enc_file.exists():
-        sys.exit(f"No .avault/nsec.enc in {repo}")
+        sys.exit(f"No nsec.enc in {avault_dir}")
 
     config = json.loads(config_file.read_text())
     agent_pk = PublicKey.parse(config["agent_npub"])

@@ -235,6 +235,10 @@ branch's configured upstream (`git push`), not a hard-coded `origin/main`.
 The first push must set an upstream, for example `git push -u origin main`.
 Missing Git setup or a failed push emits a warning; the encrypted vault still
 saves locally. The program does not create a Git repo or a GitHub remote.
+Because writes wait for a synchronous push (up to 60 seconds), the default
+Unix-socket client timeout for `set`/`delete` is 120 seconds; reads retain the
+five-second default. Callers that override the write timeout must allow enough
+time for a slow remote, or they may see a timeout after the local write succeeded.
 
 Only the four named files are staged and committed. `.avault/app.json`,
 pairing logs, old layout files, backup folders, and unrelated staged changes
@@ -256,6 +260,11 @@ four files does **not** back up the private NIP-46 app pairing needed for
 reconnecting without a fresh signer approval; protect that locally with a
 separate restricted backup. Restore and decrypt-test a backup before relying
 on it for recovery.
+
+`fleet-audit --repo PATH` and `fleet-recover --repo PATH` accept either a
+checkout of this vault-data repository (files at its root) or an older
+workspace checkout (files under `PATH/.avault/`). Recovery prints private key
+material: never run it with an owner nsec in shell arguments or shared logs.
 
 ---
 

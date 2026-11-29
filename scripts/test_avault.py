@@ -918,7 +918,41 @@ class TestLoadConfig:
 
 # --- Tests: Fleet commands ---
 
+def test_daemon_request_waits_for_synchronous_write_push(monkeypatch):
+    observed = []
+
+    class FakeSocket:
+        def settimeout(self, seconds):
+            observed.append(seconds)
+
+        def connect(self, path):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(avault.socket, "socket", lambda *args: FakeSocket())
+    monkeypatch.setattr(avault, "send_msg", lambda sock, req: None)
+    monkeypatch.setattr(avault, "recv_msg", lambda sock: {"ok": True})
+    assert avault.daemon_request({"cmd": "set"})["ok"]
+    assert observed[-1] >= 65
+    assert avault.daemon_request({"cmd": "get"})["ok"]
+    assert observed[-1] == 5
+
+
 class TestFleetAudit:
+    @patch("avault.nip44_decrypt")
+    def test_fleet_audit_accepts_vault_repo_root(self, mock_decrypt, tmp_workspace, capsys):
+        avault.AVAULT_DIR.mkdir()
+        avault.CONFIG_FILE.write_text(json.dumps({"agent_npub": "npub1agent"}))
+        avault.CENTRAL_FILE.write_text("encrypted-manifest\n")
+        mock_decrypt.return_value = json.dumps({"version": 1, "secrets": {}})
+        avault.JSON_OUTPUT = True
+        args = Mock(owner_nsec="test-owner-key", repo=str(avault.AVAULT_DIR))
+        with patch("avault.Keys.parse"), patch("avault.PublicKey.parse"):
+            avault.cmd_fleet_audit(args)
+        assert json.loads(capsys.readouterr().out)["secrets"] == {}
+
     @patch("avault.nip44_decrypt")
     def test_fleet_audit_decrypts_central(self, mock_decrypt, tmp_workspace, capsys):
         """fleet-audit decrypts secrets.central and outputs metadata."""
@@ -951,6 +985,18 @@ class TestFleetAudit:
 
 
 class TestFleetRecover:
+    @patch("avault.nip44_decrypt")
+    def test_fleet_recover_accepts_vault_repo_root(self, mock_decrypt, tmp_workspace, capsys):
+        avault.AVAULT_DIR.mkdir()
+        avault.CONFIG_FILE.write_text(json.dumps({"agent_npub": "npub1agent"}))
+        avault.NSEC_ENC_FILE.write_text("encrypted-nsec\n")
+        mock_decrypt.return_value = "test-recovered-key"
+        avault.JSON_OUTPUT = True
+        args = Mock(owner_nsec="test-owner-key", repo=str(avault.AVAULT_DIR), full=False)
+        with patch("avault.Keys.parse"), patch("avault.PublicKey.parse"):
+            avault.cmd_fleet_recover(args)
+        assert json.loads(capsys.readouterr().out)["agent_nsec"] == "test-recovered-key"
+
     @patch("avault.nip44_decrypt")
     def test_fleet_recover_nsec(self, mock_decrypt, tmp_workspace, capsys):
         """fleet-recover decrypts agent nsec."""
