@@ -1,0 +1,5 @@
+# Generated Python bytecode is not source.
+__pycache__/
+
+# NIP-46 pairing app key is a credential, not safe to commit.
+.avault/app.json

@@ -55,13 +55,23 @@ If someone gets access to the machine, they get all the secrets. If the repo is 
 └─────────────┘
 ```
 
-### What's on disk (safe to commit)
+### What's on disk
 
 | File | Contents | Encrypted? |
 |------|----------|-----------|
-| `avault.enc` | All secrets (API keys, tokens, passwords) | ✅ NIP-44 |
-| `nsec.enc` | Agent's Nostr private key | ✅ NIP-44 (encrypted to operator's pubkey) |
-| `nip46.json` | Connection config (pubkeys, relay URL) | No — all public info |
+| `.avault/secrets.vault` | All secrets (API keys, tokens, passwords) | ✅ NIP-44 |
+| `.avault/nsec.enc` | Agent's Nostr private key | ✅ NIP-44 (encrypted to owner's pubkey) |
+| `.avault/config.json` | Connection config (pubkeys, relay URL) | No — public info |
+
+After first NIP-46 unlock without a local nsec, `.avault/app.json` contains a
+pairing app private key and secret (mode `0600`). It is **not safe to commit**;
+the repository ignores it. Keep this file private to reuse your signer's approval
+on subsequent daemon starts. A lost file requires pairing again.
+
+The daemon can also sign NIP-98 HTTP authentication events using the agent key
+already in RAM via its Unix socket: send `{"cmd":"nip98","url":"https://...","method":"GET"}`.
+The response contains an `Authorization: Nostr ...` header value. Treat it as
+a short-lived credential; do not print it in logs.
 
 ### What's in RAM (daemon process only)
 
