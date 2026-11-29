@@ -45,7 +45,7 @@ Use avault to keep agent secrets encrypted on disk and serve them from an unlock
 ## Pitfalls
 - The shipped `doctor` flags a missing plaintext nsec and missing Git repository even when a deliberately nsec-free daemon is healthy. Check the live socket and readback instead; do not weaken the security model to satisfy the diagnostic.
 - `secrets.central` may be absent after migrating without a local nsec. Do not invent its contents; create it only through a supported, tested encrypted path.
-- A saved NIP-46 `bunker://` pairing is signer-dependent: reconnect was verified on a working relay, but an unreachable relay can wait without showing a new prompt. A QR scan/hourglass is not proof of signer handshake or vault unlock.
+- The code builds `bunker://` internally for reconnecting its saved app identity; **there is no CLI to import a signer-provided bunker URL**. Reconnect was verified on a working relay, but an unreachable relay can wait without showing a new prompt. A QR scan/hourglass is not proof of signer handshake or vault unlock.
 - The CLI `list` includes notes as well as names and key labels; filter metadata before sending output to chat.
 
 ## Verification
