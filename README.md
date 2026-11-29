@@ -43,9 +43,9 @@ If someone gets access to the machine, they get all the secrets. If the repo is 
 ┌─────────────┐     NIP-46 (Nostr relay)     ┌──────────────┐
 │  Agent VPS   │◄──────────────────────────────►│  Your Phone  │
 │              │                                │   (Amber)    │
-│  avault.enc  │  "decrypt nsec.enc please"     │              │
+│ secrets.vault│  "decrypt nsec.enc please"    │              │
 │  nsec.enc    │◄───────────────────────────────│  [Approve ✓] │
-│  nip46.json  │                                │              │
+│ config.json  │                                │              │
 │              │  nsec (decrypted, RAM only)     │  Holds the   │
 │  ┌────────┐  │◄───────────────────────────────│  master key  │
 │  │ Daemon │  │                                └──────────────┘
@@ -65,13 +65,21 @@ If someone gets access to the machine, they get all the secrets. If the repo is 
 
 After first NIP-46 unlock without a local nsec, `.avault/app.json` contains a
 pairing app private key and secret (mode `0600`). It is **not safe to commit**;
-the repository ignores it. Keep this file private to reuse your signer's approval
-on subsequent daemon starts. A lost file requires pairing again.
+the repository ignores it, but a different `WORKSPACE` Git repo may not. The
+same app key and pairing token can reconnect if the signer permits it (verified
+with a live remote-sign test), but that is signer-dependent. Keep the signer
+available for a fresh pairing after a failed restart.
 
 The daemon can also sign NIP-98 HTTP authentication events using the agent key
 already in RAM via its Unix socket: send `{"cmd":"nip98","url":"https://...","method":"GET"}`.
 The response contains an `Authorization: Nostr ...` header value. Treat it as
 a short-lived credential; do not print it in logs.
+
+To test the **operator's remote signer** and the saved pairing (rather than the
+agent key in the daemon), run `python3 scripts/avault.py test-sign --timeout 90`.
+It requests and verifies a kind-1 signature without publishing the event;
+the signer may ask for `sign_event` approval. A successful daemon `status` by
+itself does not test remote-signing after reconnection.
 
 ### What's in RAM (daemon process only)
 
@@ -99,13 +107,13 @@ pip install qrcode[pil]  # optional, for QR code generation
 ### 1. Initialize
 
 ```bash
-# Replace with the operator's Nostr public key
-python3 avault.py init --signer-npub npub1abc...
+# Replace with the operator's Nostr public key; set WORKSPACE explicitly
+python3 scripts/avault.py init --owner-npub npub1abc...
 
 # Output:
-#   avault.enc created (empty vault)
-#   nsec.enc created (encrypted to operator's npub)
-#   nip46.json created (connection config)
+#   .avault/secrets.vault created (empty vault)
+#   .avault/nsec.enc created (encrypted to operator's npub)
+#   .avault/config.json created (connection config)
 ```
 
 This generates the agent's Nostr keypair (if none exists) and creates the encrypted vault files.
@@ -114,23 +122,23 @@ This generates the agent's Nostr keypair (if none exists) and creates the encryp
 
 ```bash
 # Add secrets one by one
-python3 avault.py set openai --key API_KEY --value "sk-..." --note "GPT-4 access"
-python3 avault.py set database --key PASSWORD --value "hunter2"
+python3 scripts/avault.py set openai --key API_KEY --value "sk-..." --note "GPT-4 access"
+python3 scripts/avault.py set database --key PASSWORD --value "hunter2"
 
 # Or bulk-import from ~/.profile
-python3 avault.py migrate
+python3 scripts/avault.py migrate
 ```
 
 ### 3. Start the daemon (RAM-only mode)
 
 ```bash
-python3 avault.py daemon start
+python3 scripts/avault.py daemon start
 ```
 
 On start, the daemon:
 1. Connects to the operator's Nostr signer (Amber) via NIP-46
 2. Asks the signer to decrypt `nsec.enc` → agent's nsec in RAM
-3. Uses the nsec to decrypt `avault.enc` → all secrets in RAM
+3. Uses the nsec to decrypt `.avault/secrets.vault` → all secrets in RAM
 4. Listens on a unix socket for CLI requests
 
 **The operator must approve the connection in their signer app.** This is by design — every boot requires human authorization.
@@ -139,26 +147,26 @@ On start, the daemon:
 
 ```bash
 # List all secret groups
-python3 avault.py list
+python3 scripts/avault.py list
 
 # Get a specific secret
-python3 avault.py get openai --key API_KEY
+python3 scripts/avault.py get openai --key API_KEY
 
 # Get all key-value pairs in a group
-python3 avault.py get database
+python3 scripts/avault.py get database
 
 # Export as shell variables (for sourcing in scripts)
-eval $(python3 avault.py export --shell)
+eval $(python3 scripts/avault.py export --shell)
 
 # Check what's in ~/.profile but not in the vault
-python3 avault.py audit
+python3 scripts/avault.py audit
 ```
 
 ### 5. Stop the daemon
 
 ```bash
-python3 avault.py daemon stop    # wipes RAM, removes socket
-python3 avault.py daemon status  # verify it's gone
+python3 scripts/avault.py daemon stop    # wipes RAM, removes socket
+python3 scripts/avault.py daemon status  # verify it's gone
 ```
 
 ---
@@ -167,7 +175,8 @@ python3 avault.py daemon status  # verify it's gone
 
 | Command | Description |
 |---------|-------------|
-| `init --signer-npub <npub>` | Create vault + encrypt agent nsec for operator |
+| `init --owner-npub <npub>` | Create vault + encrypt agent nsec for operator |
+| `test-sign [--timeout N]` | Reconnect saved NIP-46 app and verify an unpublished operator signature |
 | `daemon start [-b] [--timeout N]` | Start daemon (NIP-46 → signer → decrypt → serve) |
 | `daemon stop` | Stop daemon, wipe secrets from RAM |
 | `daemon status` | Check if daemon is running |
@@ -188,7 +197,7 @@ python3 avault.py daemon status  # verify it's gone
 
 avault uses **NIP-44 v2** (XChaCha20-Poly1305 + HKDF + HMAC-SHA256) for all encryption:
 
-- **Self-encryption**: The vault (`avault.enc`) is encrypted with the agent's own key pair. Only the agent can decrypt it.
+- **Self-encryption**: The vault (`.avault/secrets.vault`) is encrypted with the agent's own key pair. Only the agent can decrypt it.
 - **Operator backup**: The agent's nsec (`nsec.enc`) is encrypted to the operator's public key. Only the operator's signer can decrypt it — this is the disaster recovery path.
 
 Every write re-encrypts the entire vault with a fresh random nonce. Even identical content produces different ciphertext.
@@ -218,12 +227,13 @@ The socket has mode `0600` — only the agent's user can connect.
 
 ### Auto-commit
 
-Every vault write (set/delete) automatically:
-1. Re-encrypts the vault to disk
-2. `git add avault.enc && git commit`
-3. `git push` (in background, non-blocking)
-
-This gives you full version history of vault changes (as ciphertext — safe to push).
+Every vault write (set/delete) re-encrypts the vault to disk. When `WORKSPACE`
+is a Git repository, auto-commit stages and commits only the encrypted vault,
+encrypted nsec, public config and encrypted central metadata. It does **not**
+stage `.avault/app.json` or previously staged unrelated files. Still add an
+ignore rule for the private pairing key in the *actual workspace repo*; this
+source repository's `.gitignore` does not cover another checkout. Review old
+flat-file deletions separately after migration before committing them.
 
 ---
 
@@ -232,7 +242,7 @@ This gives you full version history of vault changes (as ciphertext — safe to 
 | Threat | Protection |
 |--------|-----------|
 | Disk compromise | All secrets encrypted with NIP-44 (XChaCha20-Poly1305) |
-| Repo leak | Only ciphertext in repo — useless without the nsec |
+| Repo leak | Encrypted files can be versioned, but private `.avault/app.json` must be excluded in the actual workspace |
 | Process memory dump | Secrets only in RAM while daemon runs; kill = wipe |
 | Unauthorized daemon start | Requires operator's NIP-46 signer approval each boot |
 | Socket hijack | Unix socket with mode 0600, local user only |
@@ -299,7 +309,7 @@ api_key = get_secret("openai", "API_KEY")
 ### Daemon health check (for monitoring)
 
 ```bash
-python3 avault.py daemon status
+python3 scripts/avault.py daemon status
 # Output: Daemon: running (PID 12345)
 #         Agent:  npub1...
 #         Vault:  7 secret(s)
@@ -318,11 +328,11 @@ python3 avault.py daemon status
 | `AVAULT_PID` | `/run/user/<uid>/avault.pid` | PID file path |
 | `NOSTR_NSEC` | (from `~/.profile`) | Agent's nsec for local-mode fallback |
 
-### nip46.json
+### .avault/config.json
 
 ```json
 {
-  "signer_npub": "npub1...",
+  "owner_npub": "npub1...",
   "agent_npub": "npub1...",
   "relay": "wss://relay.damus.io"
 }

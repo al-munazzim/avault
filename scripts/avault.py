@@ -48,7 +48,7 @@ import struct
 import subprocess
 import sys
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 try:
@@ -253,14 +253,21 @@ def save_vault(vault: dict, keys: Keys, owner_pk: PublicKey | None = None) -> No
 
 
 def _auto_commit() -> None:
-    """Auto-commit and push vault changes (ciphertext only, safe to push)."""
+    """Commit only public configuration and encrypted files, never pairing keys."""
     try:
-        subprocess.run(
-            ["git", "add", ".avault/"],
+        files = [str(path.relative_to(WORKSPACE)) for path in
+                 (VAULT_FILE, NSEC_ENC_FILE, CONFIG_FILE, CENTRAL_FILE)
+                 if path.is_file() and not path.is_symlink()]
+        if not files:
+            return
+        staged = subprocess.run(
+            ["git", "add", "--", *files],
             cwd=str(WORKSPACE), capture_output=True, timeout=10,
         )
+        if staged.returncode != 0:
+            return
         result = subprocess.run(
-            ["git", "commit", "-m", "avault: vault updated"],
+            ["git", "commit", "--only", "-m", "avault: vault updated", "--", *files],
             cwd=str(WORKSPACE), capture_output=True, timeout=10,
         )
         if result.returncode == 0:
@@ -330,24 +337,9 @@ def auto_migrate_layout() -> bool:
             except Exception:
                 pass  # non-fatal
 
-    # Auto-commit migration
-    try:
-        # Remove old files from git
-        for f in [_LEGACY_VAULT, _LEGACY_NSEC_ENC, _LEGACY_NIP46]:
-            subprocess.run(
-                ["git", "rm", "--cached", "-f", f.name],
-                cwd=str(WORKSPACE), capture_output=True, timeout=10,
-            )
-        subprocess.run(
-            ["git", "add", ".avault/"],
-            cwd=str(WORKSPACE), capture_output=True, timeout=10,
-        )
-        subprocess.run(
-            ["git", "commit", "-m", "avault: migrate to .avault/ directory layout"],
-            cwd=str(WORKSPACE), capture_output=True, timeout=10,
-        )
-    except Exception:
-        pass
+    # Do not auto-stage a directory containing the private NIP-46 app key.
+    # Review and commit the old-file removals manually after migration.
+    _auto_commit()
 
     print("Migration complete.\n")
     return True
@@ -418,6 +410,54 @@ def daemon_request(req: dict, timeout: float = 5.0) -> dict:
         return {"ok": False, "error": "Daemon request timed out"}
     finally:
         sock.close()
+
+
+async def remote_sign_probe(timeout_secs: int = 30) -> str:
+    """Reconnect the saved NIP-46 app and verify an unpublished signer event."""
+    config = load_config()
+    if not config or not config.get("owner_npub") or not config.get("relay"):
+        raise ValueError("Missing owner or relay configuration")
+    pairing_file = AVAULT_DIR / "app.json"
+    if not pairing_file.exists():
+        raise FileNotFoundError("NIP-46 pairing file missing")
+    if pairing_file.is_symlink() or pairing_file.stat().st_mode & 0o077:
+        raise PermissionError("Unsafe NIP-46 pairing file")
+    pairing = json.loads(pairing_file.read_text())
+    if not pairing.get("secret_key") or not pairing.get("secret"):
+        raise ValueError("Incomplete NIP-46 pairing file")
+
+    owner = PublicKey.parse(config["owner_npub"])
+    uri = NostrConnectUri.parse(
+        f'bunker://{owner.to_hex()}?relay={config["relay"]}&secret={pairing["secret"]}'
+    )
+    nc = NostrConnect(uri, Keys.parse(pairing["secret_key"]), timedelta(seconds=timeout_secs), None)
+    signer_pk = await nc.get_public_key_async()
+    if signer_pk.to_hex() != owner.to_hex():
+        raise ValueError("Remote signer identity differs from configured owner")
+    print("NIP-46 signer connected; waiting for sign_event approval...", file=sys.stderr)
+    unsigned = EventBuilder(Kind(1), "avault NIP-46 signer test (not published)").finalize_unsigned(signer_pk)
+    signed = await nc.sign_event_async(unsigned)
+    if signed is None or not signed.verify() or signed.author().to_hex() != owner.to_hex():
+        raise ValueError("Remote signature verification failed")
+    requested = json.loads(unsigned.as_json())
+    received = json.loads(signed.as_json())
+    if any(received.get(key) != value for key, value in requested.items()):
+        raise ValueError("Remote signature verification failed")
+    return signer_pk.to_bech32()
+
+
+def cmd_test_sign(args: argparse.Namespace) -> None:
+    """Test the saved remote signer pairing without publishing an event."""
+    try:
+        signer = asyncio.run(asyncio.wait_for(
+            remote_sign_probe(args.timeout), timeout=args.timeout * 2 + 5
+        ))
+    except Exception as exc:
+        if isinstance(exc, TimeoutError) or "timeout" in str(exc).lower():
+            sys.exit("NIP-46 test-sign timed out; check signer approval and relay")
+        sys.exit(f"NIP-46 test-sign failed ({type(exc).__name__}); check pairing and relay")
+    output({"ok": True, "signer_npub": signer, "published": False},
+           lambda data: print(f"NIP-46 remote signature verified: {data['signer_npub']} (not published)"))
 
 
 # ============================================================
@@ -1436,6 +1476,10 @@ def main():
     # unlock
     sub.add_parser("unlock", help="Verify vault access")
 
+    # remote signer probe (not the agent key held by the daemon)
+    p_sign = sub.add_parser("test-sign", help="Verify saved NIP-46 pairing with an unpublished remote signature")
+    p_sign.add_argument("--timeout", type=int, default=120, help="Timeout for each NIP-46 request in seconds")
+
     # list
     sub.add_parser("list", help="List secrets")
 
@@ -1505,6 +1549,7 @@ def main():
         "daemon": cmd_daemon,
         "init": cmd_init,
         "unlock": cmd_unlock,
+        "test-sign": cmd_test_sign,
         "list": cmd_list,
         "get": cmd_get,
         "set": cmd_set,
