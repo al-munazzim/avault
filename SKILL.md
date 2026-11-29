@@ -1,6 +1,6 @@
 ---
 name: avault
-description: NIP-44 encrypted secret vault with NIP-46 remote signing. Use when managing agent secrets (API keys, tokens, credentials), bootstrapping agent identity, or setting up operator-controlled secret access via Nostr signers (Amber, nsec.app). Secrets live in RAM only when the daemon runs — disk holds only ciphertext.
+description: NIP-44 encrypted secret vault with NIP-46 remote signing. Use when managing agent secrets (API keys, tokens, credentials), bootstrapping agent identity, or setting up operator-controlled secret access via Nostr signers (Amber, nsec.app).
 ---
 
 # avault — Agent Vault
@@ -10,10 +10,11 @@ Encrypted secret management for AI agents. Operator's phone (Nostr signer) acts 
 ## Architecture
 
 ```
-On disk (safe to commit):          In RAM (daemon only):
+On disk:                           In RAM (daemon only):
   avault.enc  — NIP-44 ciphertext    nsec (agent identity)
   nsec.enc    — nsec encrypted       decrypted vault (all secrets)
   nip46.json  — public connection    NIP-46 session
+  .avault/app.json — pairing key (PRIVATE, never commit)
 ```
 
 **Daemon** (`avault daemon start`): connects to operator's signer via NIP-46, decrypts nsec, decrypts vault, serves secrets over unix socket. Kill it → secrets gone.
@@ -58,7 +59,10 @@ On start:
 3. nsec decrypts `avault.enc` → all secrets in RAM
 4. Listens on unix socket (`$XDG_RUNTIME_DIR/avault.sock`, mode 0600)
 
-Operator must approve in their signer app.
+Operator approves first pairing in their signer app. A private, mode-0600
+`.avault/app.json` reuses the paired app identity on subsequent starts; it is
+git-ignored and must never be committed. An approval may still be required if
+the signer did not grant persistent permission.
 
 ### 4. Use secrets
 
@@ -102,7 +106,8 @@ avault daemon status    # check if running
 - **NIP-44 v2** (XChaCha20-Poly1305): vault encrypted with agent's own key (self-encrypt)
 - **nsec.enc**: agent's nsec encrypted to operator's pubkey — disaster recovery
 - **Unix socket**: mode 0600, only agent's user can connect
-- **Signer approval**: each daemon start requires operator's NIP-46 signer approval
+- **Signer approval**: first pairing requires approval; subsequent starts depend on the signer's saved permission
+- **Pairing key**: `.avault/app.json` is a private credential for NIP-46 pairing, not ciphertext; never commit it
 - **Kill = wipe**: daemon stop or reboot erases all secrets from memory
 
 ## NIP-46 Signer Setup

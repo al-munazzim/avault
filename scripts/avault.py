@@ -37,6 +37,7 @@ Files (all in .avault/, safe to commit — ciphertext or public info):
 
 import argparse
 import asyncio
+import base64
 import json
 import os
 import re
@@ -57,11 +58,14 @@ except ImportError:
     HAS_QRCODE = False
 
 from nostr_sdk import (
+    EventBuilder,
+    Kind,
     Keys,
     Nip44Version,
     NostrConnect,
     NostrConnectUri,
     PublicKey,
+    Tag,
     nip44_decrypt,
     nip44_encrypt,
 )
@@ -438,13 +442,9 @@ class VaultDaemon:
         signer_hex = PublicKey.parse(owner_npub).to_hex()
         relay = config.get("relay", DEFAULT_RELAY)
         agent_name = config.get("agent_name", "avault")
+        pairing_file = AVAULT_DIR / "app.json"
 
-        # Use a fresh secret to force clean NIP-46 handshake.
         secret = secrets_mod.token_hex(16)
-
-        bunker_uri = f"bunker://{signer_hex}?relay={relay}&secret={secret}"
-
-        uri = NostrConnectUri.parse(bunker_uri)
 
         # For NIP-46 transport, we need app_keys. Two modes:
         # 1. If agent nsec is available (e.g. first boot, migration): use it directly
@@ -454,20 +454,27 @@ class VaultDaemon:
         nsec = get_nsec_string()
         if nsec:
             app_keys = Keys.parse(nsec)
+            uri = NostrConnectUri.parse(f"bunker://{signer_hex}?relay={relay}&secret={secret}")
             print(f"⏳ Connecting to signer via NIP-46 (known identity: {agent_name})...")
         else:
-            app_keys = Keys.generate()
-            print(f"⏳ Connecting to signer via NIP-46 (ephemeral identity)...")
-            print(f"   ⚠️  New app key — approve in your signer!")
-
-            # Show QR code for operator to scan with Amber
-            # nostrconnect:// URI for the operator to initiate pairing
-            app_pubhex = app_keys.public_key().to_hex()
-            connect_uri = f"nostrconnect://{app_pubhex}?relay={relay}&secret={secret}&metadata=%7B%22name%22%3A%22{agent_name}%22%7D"
-            print(f"\n📱 Scan this QR code with your Nostr signer (Amber):\n")
-            _print_qr(connect_uri)
-            print(f"\n   Or paste this URI manually:")
-            print(f"   {connect_uri}\n")
+            if pairing_file.exists():
+                if pairing_file.is_symlink() or pairing_file.stat().st_mode & 0o077:
+                    raise PermissionError(f"Unsafe pairing file: {pairing_file}")
+                pairing = json.loads(pairing_file.read_text())
+                app_keys = Keys.parse(pairing["secret_key"])
+                secret = pairing["secret"]
+                uri = NostrConnectUri.parse(f"bunker://{signer_hex}?relay={relay}&secret={secret}")
+                print("⏳ Connecting to signer via NIP-46 (paired app identity)...")
+            else:
+                app_keys = Keys.generate()
+                app_pubhex = app_keys.public_key().to_hex()
+                connect_uri = f"nostrconnect://{app_pubhex}?relay={relay}&secret={secret}&metadata=%7B%22name%22%3A%22{agent_name}%22%7D"
+                uri = NostrConnectUri.parse(connect_uri)
+                print("⏳ Connecting to signer via NIP-46 (new app identity)...")
+                print("   ⚠️  New app key — approve in your signer!")
+                print("\n📱 Scan this QR code with your Nostr signer (Amber):\n")
+                _print_qr(connect_uri)
+                print(f"\n   Or paste this URI manually:\n   {connect_uri}\n")
 
         nc = NostrConnect(uri, app_keys, timedelta(seconds=timeout_secs), None)
 
@@ -477,7 +484,7 @@ class VaultDaemon:
         # get_public_key() triggers the connect handshake.
         # Already-paired signers (Amber) may respond "ack" — that's fine.
         try:
-            signer_pk = await nc.get_public_key()
+            signer_pk = await nc.get_public_key_async()
             print(f"✅ Connected to signer: {signer_pk.to_bech32()}")
         except Exception as e:
             if "ack" in str(e).lower():
@@ -506,9 +513,15 @@ class VaultDaemon:
             raise ValueError("agent_npub missing from config.json — needed to decrypt nsec.enc")
 
         agent_pk = PublicKey.parse(agent_npub)
-        nsec_str = await nc.nip44_decrypt(agent_pk, nsec_ciphertext)
+        nsec_str = await nc.nip44_decrypt_async(agent_pk, nsec_ciphertext)
 
         print("✅ nsec decrypted (in RAM only)")
+        if not nsec and not pairing_file.exists():
+            AVAULT_DIR.mkdir(parents=True, exist_ok=True)
+            fd = os.open(pairing_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump({"secret_key": app_keys.secret_key().to_hex(), "secret": secret}, f)
+                f.write("\n")
         return Keys.parse(nsec_str)
 
     def decrypt_vault(self) -> None:
@@ -535,6 +548,23 @@ class VaultDaemon:
                     "vault_version": self.vault.get("version") if self.vault else None,
                 },
             }
+
+        if cmd == "nip98":
+            if not self.keys:
+                return {"ok": False, "error": "No keys loaded"}
+            url = req.get("url", "")
+            method = str(req.get("method", "GET")).upper()
+            if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+                return {"ok": False, "error": "HTTP(S) URL required"}
+            if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+                return {"ok": False, "error": "Unsupported HTTP method"}
+            event = EventBuilder(Kind(27235), "").tags([
+                Tag.parse(["u", url]), Tag.parse(["method", method])
+            ]).finalize(self.keys)
+            return {"ok": True, "data": {
+                "header": "Nostr " + base64.b64encode(event.as_json().encode()).decode(),
+                "pubkey": event.author().to_hex(),
+            }}
 
         if cmd == "list":
             if not self.vault:

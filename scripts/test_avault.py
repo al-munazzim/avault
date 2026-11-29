@@ -1,6 +1,8 @@
 """Tests for avault — Agent Vault."""
 
 import json
+import asyncio
+import base64
 import os
 import tempfile
 from datetime import datetime, timezone
@@ -8,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch, MagicMock
 
 import pytest
+from nostr_sdk import Event
 
 # Import the module under test
 import avault
@@ -302,6 +305,44 @@ class TestBuildCentralManifest:
 
 # --- Tests: VaultDaemon request handling ---
 
+class TestNip46Boot:
+    def test_async_sdk_unlocks_and_reuses_pairing(self, tmp_workspace, monkeypatch):
+        """A fresh pairing is saved only after successful decryption and reused."""
+        avault.NSEC_ENC_FILE.parent.mkdir()
+        avault.NSEC_ENC_FILE.write_text("encrypted-agent-nsec")
+        app = Mock()
+        app.secret_key.return_value.to_hex.return_value = "app-secret-key"
+        app.public_key.return_value.to_hex.return_value = "app-public-key"
+        monkeypatch.setattr(avault, "get_nsec_string", lambda: None)
+        monkeypatch.setattr(avault.Keys, "generate", lambda: app)
+        monkeypatch.setattr(avault.Keys, "parse", lambda value: app if value == "app-secret-key" else "unlocked-agent")
+        monkeypatch.setattr(avault, "_print_qr", lambda uri: None)
+        uris = []
+        monkeypatch.setattr(avault.NostrConnectUri, "parse", lambda uri: uris.append(uri) or uri)
+        monkeypatch.setattr(avault.PublicKey, "parse", lambda value: Mock(to_hex=lambda: "owner-hex"))
+
+        class FakeConnect:
+            def __init__(self, uri, keys, timeout, _):
+                self.uri = uri
+
+            async def get_public_key_async(self):
+                return Mock(to_bech32=lambda: "npub-owner")
+
+            async def nip44_decrypt_async(self, pubkey, ciphertext):
+                assert ciphertext == "encrypted-agent-nsec"
+                return "agent-secret-key"
+
+        monkeypatch.setattr(avault, "NostrConnect", FakeConnect)
+        config = {"owner_npub": "npub-owner", "agent_npub": "npub-agent"}
+        for _ in range(2):
+            assert asyncio.run(avault.VaultDaemon().start_nip46(config)) == "unlocked-agent"
+        assert uris[0].startswith("nostrconnect://app-public-key?")
+        assert uris[1].startswith("bunker://owner-hex?")
+        pairing = avault.AVAULT_DIR / "app.json"
+        assert pairing.stat().st_mode & 0o777 == 0o600
+        assert json.loads(pairing.read_text())["secret_key"] == "app-secret-key"
+
+
 class TestDaemonRequests:
     def setup_method(self):
         self.daemon = avault.VaultDaemon()
@@ -326,6 +367,26 @@ class TestDaemonRequests:
         assert resp["ok"] is True
         assert resp["data"]["running"] is True
         assert resp["data"]["secrets_count"] == 1
+
+    def test_nip98_signs_url_and_method_with_agent_identity(self):
+        self.daemon.keys = avault.Keys.generate()
+        resp = self.daemon.handle_request({
+            "cmd": "nip98", "url": "https://example.org/api/account", "method": "POST"
+        })
+        assert resp["ok"] is True
+        scheme, token = resp["data"]["header"].split(" ", 1)
+        assert scheme == "Nostr"
+        event = json.loads(base64.b64decode(token))
+        assert event["kind"] == 27235
+        assert ["u", "https://example.org/api/account"] in event["tags"]
+        assert ["method", "POST"] in event["tags"]
+        assert Event.from_json(json.dumps(event)).verify()
+        assert resp["data"]["pubkey"] == event["pubkey"]
+
+    def test_nip98_refuses_invalid_url(self):
+        self.daemon.keys = avault.Keys.generate()
+        resp = self.daemon.handle_request({"cmd": "nip98", "url": "file:///etc/passwd"})
+        assert resp["ok"] is False
 
     def test_list(self):
         resp = self.daemon.handle_request({"cmd": "list"})
@@ -524,6 +585,7 @@ class TestStale:
     @patch("avault.load_vault")
     def test_stale_detection(self, mock_load, mock_keys, mock_dr, capsys, tmp_workspace, sample_vault):
         mock_keys.return_value = Mock()
+        sample_vault["secrets"]["blink"]["rotated"] = datetime.now(timezone.utc).date().isoformat()
         mock_load.return_value = sample_vault
 
         avault.JSON_OUTPUT = True
