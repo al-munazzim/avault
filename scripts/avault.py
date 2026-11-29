@@ -48,7 +48,7 @@ import struct
 import subprocess
 import sys
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 try:
@@ -235,7 +235,8 @@ def save_central_manifest(vault: dict, keys: Keys, owner_pk: PublicKey) -> None:
     CENTRAL_FILE.write_text(encrypted + "\n")
 
 
-def save_vault(vault: dict, keys: Keys, owner_pk: PublicKey | None = None) -> None:
+def save_vault(vault: dict, keys: Keys, owner_pk: PublicKey | None = None,
+               auto_commit: bool = True) -> None:
     AVAULT_DIR.mkdir(parents=True, exist_ok=True)
     plaintext = json.dumps(vault, indent=2)
     encrypted = nip44_encrypt(
@@ -249,28 +250,55 @@ def save_vault(vault: dict, keys: Keys, owner_pk: PublicKey | None = None) -> No
             owner_pk = PublicKey.parse(config["owner_npub"])
     if owner_pk:
         save_central_manifest(vault, keys, owner_pk)
-    _auto_commit()
+    if auto_commit:
+        _auto_commit()
+
+
+def _vault_git_repo() -> bool:
+    """Require .avault itself to be the Git root, not merely inside a parent repo."""
+    try:
+        root = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], cwd=str(AVAULT_DIR),
+            capture_output=True, text=True, timeout=10,
+        )
+        return root.returncode == 0 and Path(root.stdout.strip()).resolve() == AVAULT_DIR.resolve()
+    except Exception:
+        return False
 
 
 def _auto_commit() -> None:
-    """Auto-commit and push vault changes (ciphertext only, safe to push)."""
+    """Commit allowlisted vault files in .avault's own repo and push its upstream."""
     try:
-        subprocess.run(
-            ["git", "add", ".avault/"],
-            cwd=str(WORKSPACE), capture_output=True, timeout=10,
+        if not _vault_git_repo():
+            print("avault Git backup skipped: .avault is not its own Git repository", file=sys.stderr)
+            return
+        files = [path.name for path in
+                 (VAULT_FILE, NSEC_ENC_FILE, CONFIG_FILE, CENTRAL_FILE)
+                  if path.is_file() and not path.is_symlink()]
+        if not files:
+            return
+        staged = subprocess.run(
+            ["git", "add", "--", *files],
+            cwd=str(AVAULT_DIR), capture_output=True, timeout=10,
         )
+        if staged.returncode != 0:
+            print("avault Git backup failed: could not stage allowlisted files", file=sys.stderr)
+            return
         result = subprocess.run(
-            ["git", "commit", "-m", "avault: vault updated"],
-            cwd=str(WORKSPACE), capture_output=True, timeout=10,
+            ["git", "commit", "--only", "-m", "avault: vault updated", "--", *files],
+            cwd=str(AVAULT_DIR), capture_output=True, timeout=10,
         )
         if result.returncode == 0:
-            subprocess.Popen(
-                ["git", "push", "origin", "main"],
-                cwd=str(WORKSPACE),
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            pushed = subprocess.run(
+                ["git", "push"], cwd=str(AVAULT_DIR), capture_output=True,
+                timeout=60, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
             )
+            if pushed.returncode != 0:
+                print("avault Git backup failed: push to configured upstream failed", file=sys.stderr)
+        else:
+            print("avault Git backup skipped: no commit created", file=sys.stderr)
     except Exception:
-        pass  # non-fatal — vault is saved locally regardless
+        print("avault Git backup failed; vault remains saved locally", file=sys.stderr)
 
 
 def new_vault() -> dict:
@@ -330,24 +358,9 @@ def auto_migrate_layout() -> bool:
             except Exception:
                 pass  # non-fatal
 
-    # Auto-commit migration
-    try:
-        # Remove old files from git
-        for f in [_LEGACY_VAULT, _LEGACY_NSEC_ENC, _LEGACY_NIP46]:
-            subprocess.run(
-                ["git", "rm", "--cached", "-f", f.name],
-                cwd=str(WORKSPACE), capture_output=True, timeout=10,
-            )
-        subprocess.run(
-            ["git", "add", ".avault/"],
-            cwd=str(WORKSPACE), capture_output=True, timeout=10,
-        )
-        subprocess.run(
-            ["git", "commit", "-m", "avault: migrate to .avault/ directory layout"],
-            cwd=str(WORKSPACE), capture_output=True, timeout=10,
-        )
-    except Exception:
-        pass
+    # Do not auto-stage a directory containing the private NIP-46 app key.
+    # Review and commit the old-file removals manually after migration.
+    _auto_commit()
 
     print("Migration complete.\n")
     return True
@@ -401,9 +414,11 @@ def daemon_running() -> bool:
     return SOCKET_PATH.exists()
 
 
-def daemon_request(req: dict, timeout: float = 5.0) -> dict:
+def daemon_request(req: dict, timeout: float | None = None) -> dict:
     """Send request to daemon and return response."""
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    if timeout is None:
+        timeout = 120.0 if req.get("cmd") in {"set", "delete"} else 5.0
     sock.settimeout(timeout)
     try:
         sock.connect(str(SOCKET_PATH))
@@ -418,6 +433,54 @@ def daemon_request(req: dict, timeout: float = 5.0) -> dict:
         return {"ok": False, "error": "Daemon request timed out"}
     finally:
         sock.close()
+
+
+async def remote_sign_probe(timeout_secs: int = 30) -> str:
+    """Reconnect the saved NIP-46 app and verify an unpublished signer event."""
+    config = load_config()
+    if not config or not config.get("owner_npub") or not config.get("relay"):
+        raise ValueError("Missing owner or relay configuration")
+    pairing_file = AVAULT_DIR / "app.json"
+    if not pairing_file.exists():
+        raise FileNotFoundError("NIP-46 pairing file missing")
+    if pairing_file.is_symlink() or pairing_file.stat().st_mode & 0o077:
+        raise PermissionError("Unsafe NIP-46 pairing file")
+    pairing = json.loads(pairing_file.read_text())
+    if not pairing.get("secret_key") or not pairing.get("secret"):
+        raise ValueError("Incomplete NIP-46 pairing file")
+
+    owner = PublicKey.parse(config["owner_npub"])
+    uri = NostrConnectUri.parse(
+        f'bunker://{owner.to_hex()}?relay={config["relay"]}&secret={pairing["secret"]}'
+    )
+    nc = NostrConnect(uri, Keys.parse(pairing["secret_key"]), timedelta(seconds=timeout_secs), None)
+    signer_pk = await nc.get_public_key_async()
+    if signer_pk.to_hex() != owner.to_hex():
+        raise ValueError("Remote signer identity differs from configured owner")
+    print("NIP-46 signer connected; waiting for sign_event approval...", file=sys.stderr)
+    unsigned = EventBuilder(Kind(1), "avault NIP-46 signer test (not published)").finalize_unsigned(signer_pk)
+    signed = await nc.sign_event_async(unsigned)
+    if signed is None or not signed.verify() or signed.author().to_hex() != owner.to_hex():
+        raise ValueError("Remote signature verification failed")
+    requested = json.loads(unsigned.as_json())
+    received = json.loads(signed.as_json())
+    if any(received.get(key) != value for key, value in requested.items()):
+        raise ValueError("Remote signature verification failed")
+    return signer_pk.to_bech32()
+
+
+def cmd_test_sign(args: argparse.Namespace) -> None:
+    """Test the saved remote signer pairing without publishing an event."""
+    try:
+        signer = asyncio.run(asyncio.wait_for(
+            remote_sign_probe(args.timeout), timeout=args.timeout * 2 + 5
+        ))
+    except Exception as exc:
+        if isinstance(exc, TimeoutError) or "timeout" in str(exc).lower():
+            sys.exit("NIP-46 test-sign timed out; check signer approval and relay")
+        sys.exit(f"NIP-46 test-sign failed ({type(exc).__name__}); check pairing and relay")
+    output({"ok": True, "signer_npub": signer, "published": False},
+           lambda data: print(f"NIP-46 remote signature verified: {data['signer_npub']} (not published)"))
 
 
 # ============================================================
@@ -854,7 +917,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     if VAULT_FILE.exists():
         print("secrets.vault already exists. Skipping vault creation.")
     else:
-        save_vault(new_vault(), keys, owner_pubkey)
+        save_vault(new_vault(), keys, owner_pubkey, auto_commit=False)
         print("secrets.vault created (empty vault)")
 
     # Write config.json
@@ -872,6 +935,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     vault = load_vault(keys) if VAULT_FILE.exists() else None
     save_central_manifest(vault or new_vault(), keys, owner_pubkey)
     print(f"secrets.central created")
+    _auto_commit()
 
     agent_npub = keys.public_key().to_bech32()
     print(f"\nAgent npub:  {agent_npub}")
@@ -1226,11 +1290,11 @@ def cmd_doctor(_args: argparse.Namespace) -> None:
         checks.append({"check": "daemon", "ok": False, "detail": "not running"})
 
     # 11. Git repo (for auto-commit)
-    git_ok = (WORKSPACE / ".git").is_dir()
+    git_ok = _vault_git_repo()
     checks.append({
         "check": "git_repo",
         "ok": git_ok,
-        "detail": "workspace is a git repo" if git_ok else "no .git — auto-commit won't work",
+        "detail": ".avault is its own git repo" if git_ok else ".avault needs its own git repo for auto-commit",
     })
 
     # Output
@@ -1326,18 +1390,23 @@ def _read_owner_nsec(args) -> str:
     return nsec
 
 
+def _fleet_data_dir(repo: Path) -> Path:
+    """Accept both a standalone vault Git checkout and an older workspace."""
+    return repo if (repo / "config.json").is_file() else repo / ".avault"
+
+
 def cmd_fleet_audit(args: argparse.Namespace) -> None:
     """Decrypt secrets.central metadata with owner's nsec (no secret values)."""
     owner_keys = Keys.parse(_read_owner_nsec(args))
     repo = Path(args.repo).resolve()
-    avault_dir = repo / ".avault"
+    avault_dir = _fleet_data_dir(repo)
     config_file = avault_dir / "config.json"
     central_file = avault_dir / "secrets.central"
 
     if not config_file.exists():
-        sys.exit(f"No .avault/config.json in {repo}")
+        sys.exit(f"No config.json in {avault_dir}")
     if not central_file.exists():
-        sys.exit(f"No .avault/secrets.central in {repo}")
+        sys.exit(f"No secrets.central in {avault_dir}")
 
     config = json.loads(config_file.read_text())
     agent_pk = PublicKey.parse(config["agent_npub"])
@@ -1364,15 +1433,15 @@ def cmd_fleet_recover(args: argparse.Namespace) -> None:
     print("⚠️  WARNING: This outputs sensitive key material to stdout.", file=sys.stderr)
     owner_keys = Keys.parse(_read_owner_nsec(args))
     repo = Path(args.repo).resolve()
-    avault_dir = repo / ".avault"
+    avault_dir = _fleet_data_dir(repo)
     config_file = avault_dir / "config.json"
     nsec_enc_file = avault_dir / "nsec.enc"
     vault_file = avault_dir / "secrets.vault"
 
     if not config_file.exists():
-        sys.exit(f"No .avault/config.json in {repo}")
+        sys.exit(f"No config.json in {avault_dir}")
     if not nsec_enc_file.exists():
-        sys.exit(f"No .avault/nsec.enc in {repo}")
+        sys.exit(f"No nsec.enc in {avault_dir}")
 
     config = json.loads(config_file.read_text())
     agent_pk = PublicKey.parse(config["agent_npub"])
@@ -1435,6 +1504,10 @@ def main():
 
     # unlock
     sub.add_parser("unlock", help="Verify vault access")
+
+    # remote signer probe (not the agent key held by the daemon)
+    p_sign = sub.add_parser("test-sign", help="Verify saved NIP-46 pairing with an unpublished remote signature")
+    p_sign.add_argument("--timeout", type=int, default=120, help="Timeout for each NIP-46 request in seconds")
 
     # list
     sub.add_parser("list", help="List secrets")
@@ -1505,6 +1578,7 @@ def main():
         "daemon": cmd_daemon,
         "init": cmd_init,
         "unlock": cmd_unlock,
+        "test-sign": cmd_test_sign,
         "list": cmd_list,
         "get": cmd_get,
         "set": cmd_set,

@@ -1,128 +1,36 @@
-# NIP-46 Flow with Amber — Complete Walkthrough
+# NIP-46 signer flow
 
-## Overview
+avault uses the operator's NIP-46 signer to decrypt the agent's encrypted nsec. The **agent** key then decrypts the vault in daemon RAM; the **operator** key stays with the signer. `test-sign` separately tests a remote operator signature and does not publish its event.
 
-avault uses NIP-46 (Nostr Connect) to let an operator's phone (running Amber signer)
-act as a hardware key for the agent's vault. The agent never stores its nsec in
-plaintext on disk — it's encrypted, and only the operator's signer can decrypt it.
+## Pairing directions
 
-## Prerequisites
+- `nostrconnect://`: **avault** creates a URI/QR containing a client app public key, relay and fresh pairing token. The operator scans/imports it in Amber or another compatible signer. On successful unlock, avault saves the app key/token to mode-`0600` `.avault/app.json` for later reconnection.
+- `bunker://`: in the protocol, a **signer** can provide a URL for a client to import. **avault does not currently accept an externally supplied bunker URL.** Its code constructs a `bunker://` URI internally from the configured owner/relay and saved `.avault/app.json` identity and token when reconnecting. Parsing the URI in `nostr-sdk` does not by itself implement an import workflow or authorize a new app. A signer-provided URL without a token may parse but need not authorize an unknown app.
 
-1. **Amber** installed on operator's phone (Android) — [github.com/greenart7c3/Amber](https://github.com/greenart7c3/Amber)
-2. Operator's Nostr keypair loaded in Amber
-3. Agent and Amber share at least one relay (default: `wss://relay.damus.io`)
+A signer may recognize the same saved app key/token and allow reuse on a later connection. This internal reconnect was verified with a fresh remote signature on a reachable relay; **importing a new signer-provided `bunker://` URL has not been implemented or tested**. Reuse is signer-dependent: a token for onboarding a *different* app is generally one-time. Do not discard pairing data just because a relay is down.
 
-## First-Time Setup
+## Initial setup
 
-### 1. Initialize the vault
+In the repository checkout, with a deliberate `WORKSPACE` directory and `nostr-sdk` installed:
 
-```bash
-avault init --signer-npub npub1... --agent-name "Nazim"
+```sh
+python3 scripts/avault.py init --owner-npub npub1... --agent-name "my-agent"
+python3 scripts/avault.py daemon start --foreground
 ```
 
-This creates:
-- `avault.enc` — empty vault, encrypted with agent's nsec (self-encrypt)
-- `nsec.enc` — agent's nsec, encrypted TO the operator's npub
-- `nip46.json` — connection config (public: signer npub, agent npub, agent name, relay)
+`init` creates `$WORKSPACE/.avault/{secrets.vault,nsec.enc,config.json}`. During a nsec-free unlock, the daemon generates a new app identity, displays a `nostrconnect://` QR, asks the operator's signer to decrypt `nsec.enc`, and only then stores the app pairing in `.avault/app.json`. The signer needs to allow NIP-44 decrypt for this app. The daemon decrypts `secrets.vault` in RAM and listens on its Unix socket. If no socket appears, the vault is **not** unlocked, regardless of process state or a scanning spinner.
 
-### 2. Start the daemon
+## Verify connection and reuse
 
-```bash
-avault daemon start
+```sh
+python3 scripts/avault.py daemon status
+python3 scripts/avault.py test-sign --timeout 90
 ```
 
-The daemon:
-1. Reads `nip46.json` for connection parameters
-2. Connects to relay
-3. Sends NIP-46 `connect` request to operator's signer
-4. **Operator approves in Amber** (first time: "New app wants to connect")
-5. Sends NIP-44 decrypt request for `nsec.enc`
-6. **Operator approves decrypt in Amber** (or set to auto-approve)
-7. Receives decrypted nsec → holds in RAM
-8. Decrypts `avault.enc` using nsec
-9. Serves secrets over unix socket
+`test-sign` reconnects using the saved app identity; it requests a **kind-1 signature from the remote operator signer**, checks the signature and configured owner pubkey, and does **not** publish the test event. A `sign_event` approval prompt may need action. This is separate from daemon-local NIP-98 signing with the agent key; neither alone proves the other works. Verify confidential vault values through the daemon socket without printing them, and test a daemon restart only in a controlled window with the operator available.
 
-### 3. Amber Permissions (Recommended)
+## Relay and security checks
 
-In Amber → App Permissions → avault (or your agent name):
-- **NIP-44 decrypt**: Set to "Auto-approve" (so daemon can start unattended)
-- **Connect**: "Auto-approve"
-- Everything else: "Always ask" or "Reject"
+The signer must join the relay named in the URI. A successful HTTPS HEAD or TCP connection is insufficient: test a real WebSocket upgrade (see [troubleshooting](troubleshooting.md)). If it fails, pick a relay reachable from both sides and generate a **new** QR; an old QR references the old relay/session. Keep the one-time URI and `.avault/app.json` private. This source repository ignores `app.json`, but a separate `WORKSPACE` Git repository needs its own ignore rule.
 
-## Subsequent Boots
-
-On daemon restart, the flow is the same but Amber already has the app
-paired, so it sends an "ack" instead of a full connect response. avault
-handles this gracefully.
-
-## Ephemeral Mode (No nsec on disk)
-
-If no `NOSTR_NSEC` is available (fresh agent, nsec-free deployment):
-
-1. Daemon generates ephemeral keypair
-2. Displays a **QR code** in the terminal
-3. Operator scans QR with Amber → approves new app
-4. Daemon receives the nsec via NIP-46 decrypt of `nsec.enc`
-5. Agent identity only exists in RAM while daemon runs
-
-```
-avault daemon start
-
-⏳ Connecting to signer via NIP-46 (ephemeral identity)...
-   ⚠️  New app key — approve in your signer!
-
-📱 Scan this QR code with your Nostr signer (Amber):
-
-   ▀█▀▄█▀▄▀█▀▄ ...
-   ...
-
-   Or paste this URI manually:
-   nostrconnect://abc123...?relay=wss://relay.damus.io&secret=...&metadata={"name":"Nazim"}
-```
-
-## Troubleshooting
-
-See [troubleshooting.md](troubleshooting.md) for common errors:
-- "ack" response handling
-- NIP-44 decrypt timeout
-- Relay mismatch
-- Stale socket cleanup
-
-## Security Model
-
-```
-┌─────────────────────────────────────────────────┐
-│                  DISK (safe to commit)           │
-│                                                  │
-│  avault.enc ← NIP-44(agent_sk, agent_pk, vault) │
-│  nsec.enc   ← NIP-44(agent_sk, signer_pk, nsec) │
-│  nip46.json ← {signer_npub, agent_npub, relay}  │
-└─────────────────────────────────────────────────┘
-                        │
-                   daemon start
-                        │
-                        ▼
-┌─────────────────────────────────────────────────┐
-│              RELAY (transport only)              │
-│                                                  │
-│  NIP-46 connect request → Amber                 │
-│  NIP-46 nip44_decrypt(nsec.enc) → Amber         │
-└─────────────────────────────────────────────────┘
-                        │
-                  Amber approves
-                        │
-                        ▼
-┌─────────────────────────────────────────────────┐
-│                RAM ONLY (daemon)                 │
-│                                                  │
-│  nsec (decrypted) → Keys                        │
-│  vault (decrypted) → dict of secrets             │
-│  unix socket → CLI access (owner-only, 0600)     │
-└─────────────────────────────────────────────────┘
-```
-
-**What an attacker with disk access gets:** Two ciphertext blobs and a public config file.
-Without the operator's signer, they cannot decrypt anything.
-
-**What an attacker with RAM access gets:** Everything — but that requires root on the
-running machine, at which point you have bigger problems.
+On disk, `secrets.vault` and `nsec.enc` are ciphertext, `config.json` is public connection metadata, and `app.json` is a private app key. A root user or compromised signer can still access secrets; the daemon is not an HSM.

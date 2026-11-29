@@ -4,7 +4,9 @@ import json
 import asyncio
 import base64
 import os
+import subprocess
 import tempfile
+from argparse import Namespace
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch, MagicMock
@@ -306,6 +308,25 @@ class TestBuildCentralManifest:
 # --- Tests: VaultDaemon request handling ---
 
 class TestNip46Boot:
+    def test_test_sign_cli_calls_remote_signer(self, tmp_workspace, monkeypatch, capsys):
+        async def fake_probe(timeout_secs=30):
+            assert timeout_secs == 9
+            return "npub-signer"
+
+        monkeypatch.setattr(avault, "remote_sign_probe", fake_probe)
+        monkeypatch.setattr("sys.argv", ["avault", "test-sign", "--timeout", "9"])
+        avault.main()
+        assert "npub-signer" in capsys.readouterr().out
+
+    def test_test_sign_cli_explains_signer_approval_timeout(self, tmp_workspace, monkeypatch):
+        async def fake_probe(timeout_secs=30):
+            raise RuntimeError("timeout")
+
+        monkeypatch.setattr(avault, "remote_sign_probe", fake_probe)
+        monkeypatch.setattr("sys.argv", ["avault", "test-sign"])
+        with pytest.raises(SystemExit, match="timed out.*approval"):
+            avault.main()
+
     def test_async_sdk_unlocks_and_reuses_pairing(self, tmp_workspace, monkeypatch):
         """A fresh pairing is saved only after successful decryption and reused."""
         avault.NSEC_ENC_FILE.parent.mkdir()
@@ -341,6 +362,114 @@ class TestNip46Boot:
         pairing = avault.AVAULT_DIR / "app.json"
         assert pairing.stat().st_mode & 0o777 == 0o600
         assert json.loads(pairing.read_text())["secret_key"] == "app-secret-key"
+
+    def test_remote_sign_probe_reuses_pairing_and_verifies_signer(self, tmp_workspace, monkeypatch):
+        owner = avault.Keys.generate()
+        other = avault.Keys.generate()
+        avault.AVAULT_DIR.mkdir()
+        (avault.AVAULT_DIR / "config.json").write_text(json.dumps({
+            "owner_npub": owner.public_key().to_bech32(), "relay": "wss://relay.example"
+        }))
+        pairing = avault.AVAULT_DIR / "app.json"
+        pairing.write_text(json.dumps({"secret_key": other.secret_key().to_hex(), "secret": "saved-token"}))
+        pairing.chmod(0o600)
+        uris = []
+        parse_uri = avault.NostrConnectUri.parse
+        monkeypatch.setattr(avault.NostrConnectUri, "parse", lambda raw: uris.append(raw) or parse_uri(raw))
+
+        class FakeConnect:
+            def __init__(self, uri, keys, timeout, _):
+                assert keys.public_key().to_hex() == other.public_key().to_hex()
+
+            async def get_public_key_async(self):
+                return owner.public_key()
+
+            async def sign_event_async(self, unsigned):
+                return unsigned.sign(owner)
+
+        monkeypatch.setattr(avault, "NostrConnect", FakeConnect)
+        result = asyncio.run(avault.remote_sign_probe())
+        assert result == owner.public_key().to_bech32()
+        assert uris == [f"bunker://{owner.public_key().to_hex()}?relay=wss://relay.example&secret=saved-token"]
+
+    def test_remote_sign_probe_rejects_unprotected_pairing_file(self, tmp_workspace):
+        avault.AVAULT_DIR.mkdir()
+        (avault.AVAULT_DIR / "config.json").write_text(json.dumps({"owner_npub": "npub-test", "relay": "wss://relay.example"}))
+        pairing = avault.AVAULT_DIR / "app.json"
+        pairing.write_text(json.dumps({"secret_key": "private", "secret": "token"}))
+        pairing.chmod(0o644)
+        with pytest.raises(PermissionError):
+            asyncio.run(avault.remote_sign_probe())
+
+    def test_remote_sign_probe_rejects_a_different_signed_event(self, tmp_workspace, monkeypatch):
+        owner = avault.Keys.generate()
+        app = avault.Keys.generate()
+        avault.AVAULT_DIR.mkdir()
+        avault.CONFIG_FILE.write_text(json.dumps({
+            "owner_npub": owner.public_key().to_bech32(), "relay": "wss://relay.example"
+        }))
+        pairing = avault.AVAULT_DIR / "app.json"
+        pairing.write_text(json.dumps({"secret_key": app.secret_key().to_hex(), "secret": "token"}))
+        pairing.chmod(0o600)
+
+        class FakeConnect:
+            def __init__(self, *args):
+                pass
+
+            async def get_public_key_async(self):
+                return owner.public_key()
+
+            async def sign_event_async(self, unsigned):
+                return avault.EventBuilder(avault.Kind(1), "different content").finalize(owner)
+
+        monkeypatch.setattr(avault, "NostrConnect", FakeConnect)
+        with pytest.raises(ValueError, match="Remote signature verification failed"):
+            asyncio.run(avault.remote_sign_probe())
+
+
+def test_auto_commit_excludes_pairing_and_unrelated_staged_files(tmp_workspace, monkeypatch):
+    avault.AVAULT_DIR.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "vault-backup", str(avault.AVAULT_DIR)], check=True)
+    for key, value in (("user.name", "Test"), ("user.email", "test@example.org")):
+        subprocess.run(["git", "config", key, value], cwd=avault.AVAULT_DIR, check=True)
+    remote = tmp_workspace / "backup.git"
+    subprocess.run(["git", "init", "--bare", "-q", "-b", "vault-backup", str(remote)], check=True)
+    subprocess.run(["git", "remote", "add", "backup", str(remote)], cwd=avault.AVAULT_DIR, check=True)
+    subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "initial"], cwd=avault.AVAULT_DIR, check=True)
+    subprocess.run(["git", "push", "-q", "-u", "backup", "vault-backup"], cwd=avault.AVAULT_DIR, check=True)
+    for name in ("secrets.vault", "nsec.enc", "config.json", "secrets.central", "app.json"):
+        (avault.AVAULT_DIR / name).write_text("test fixture")
+    (avault.AVAULT_DIR / "unrelated.txt").write_text("pre-staged")
+    subprocess.run(["git", "add", "app.json", "unrelated.txt"], cwd=avault.AVAULT_DIR, check=True)
+    avault._auto_commit()
+    committed = subprocess.check_output(
+        ["git", "show", "--pretty=format:", "--name-only", "HEAD"], cwd=avault.AVAULT_DIR, text=True
+    ).splitlines()
+    assert committed == ["config.json", "nsec.enc", "secrets.central", "secrets.vault"]
+    assert subprocess.check_output(["git", "diff", "--cached", "--name-only"], cwd=avault.AVAULT_DIR, text=True).splitlines() == ["app.json", "unrelated.txt"]
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=avault.AVAULT_DIR) == subprocess.check_output(
+        ["git", "rev-parse", "refs/heads/vault-backup"], cwd=remote
+    )
+
+
+def test_init_pushes_all_completed_vault_files(tmp_workspace, monkeypatch):
+    avault.AVAULT_DIR.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(avault.AVAULT_DIR)], check=True)
+    for key, value in (("user.name", "Test"), ("user.email", "test@example.org")):
+        subprocess.run(["git", "config", key, value], cwd=avault.AVAULT_DIR, check=True)
+    remote = tmp_workspace / "backup.git"
+    subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(remote)], check=True)
+    subprocess.run(["git", "remote", "add", "origin", str(remote)], cwd=avault.AVAULT_DIR, check=True)
+    subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "initial"], cwd=avault.AVAULT_DIR, check=True)
+    subprocess.run(["git", "push", "-q", "-u", "origin", "main"], cwd=avault.AVAULT_DIR, check=True)
+    owner, agent = avault.Keys.generate(), avault.Keys.generate()
+    monkeypatch.setattr(avault, "get_keys", lambda: agent)
+    monkeypatch.setattr(avault, "get_nsec_string", lambda: agent.secret_key().to_bech32())
+    avault.cmd_init(Namespace(owner_npub=owner.public_key().to_bech32(), agent_name="test-agent"))
+    names = subprocess.check_output(
+        ["git", "--git-dir", str(remote), "ls-tree", "--name-only", "-r", "main"], text=True
+    ).splitlines()
+    assert names == ["config.json", "nsec.enc", "secrets.central", "secrets.vault"]
 
 
 class TestDaemonRequests:
@@ -526,6 +655,20 @@ class TestProtocol:
 # --- Tests: cmd_doctor ---
 
 class TestDoctor:
+    def test_git_check_requires_a_separate_avault_repository(self, tmp_workspace, capsys):
+        subprocess.run(["git", "init", "-q", str(tmp_workspace)], check=True)
+        avault.AVAULT_DIR.mkdir()
+        avault.JSON_OUTPUT = True
+        with pytest.raises(SystemExit):
+            avault.cmd_doctor(Mock())
+        checks = json.loads(capsys.readouterr().out)["checks"]
+        assert next(c for c in checks if c["check"] == "git_repo")["ok"] is False
+        subprocess.run(["git", "init", "-q", str(avault.AVAULT_DIR)], check=True)
+        with pytest.raises(SystemExit):
+            avault.cmd_doctor(Mock())
+        checks = json.loads(capsys.readouterr().out)["checks"]
+        assert next(c for c in checks if c["check"] == "git_repo")["ok"] is True
+
     def test_doctor_checks_structure(self, tmp_workspace, capsys):
         """Doctor should check prerequisites and report."""
         avault.JSON_OUTPUT = True
@@ -775,7 +918,41 @@ class TestLoadConfig:
 
 # --- Tests: Fleet commands ---
 
+def test_daemon_request_waits_for_synchronous_write_push(monkeypatch):
+    observed = []
+
+    class FakeSocket:
+        def settimeout(self, seconds):
+            observed.append(seconds)
+
+        def connect(self, path):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(avault.socket, "socket", lambda *args: FakeSocket())
+    monkeypatch.setattr(avault, "send_msg", lambda sock, req: None)
+    monkeypatch.setattr(avault, "recv_msg", lambda sock: {"ok": True})
+    assert avault.daemon_request({"cmd": "set"})["ok"]
+    assert observed[-1] >= 65
+    assert avault.daemon_request({"cmd": "get"})["ok"]
+    assert observed[-1] == 5
+
+
 class TestFleetAudit:
+    @patch("avault.nip44_decrypt")
+    def test_fleet_audit_accepts_vault_repo_root(self, mock_decrypt, tmp_workspace, capsys):
+        avault.AVAULT_DIR.mkdir()
+        avault.CONFIG_FILE.write_text(json.dumps({"agent_npub": "npub1agent"}))
+        avault.CENTRAL_FILE.write_text("encrypted-manifest\n")
+        mock_decrypt.return_value = json.dumps({"version": 1, "secrets": {}})
+        avault.JSON_OUTPUT = True
+        args = Mock(owner_nsec="test-owner-key", repo=str(avault.AVAULT_DIR))
+        with patch("avault.Keys.parse"), patch("avault.PublicKey.parse"):
+            avault.cmd_fleet_audit(args)
+        assert json.loads(capsys.readouterr().out)["secrets"] == {}
+
     @patch("avault.nip44_decrypt")
     def test_fleet_audit_decrypts_central(self, mock_decrypt, tmp_workspace, capsys):
         """fleet-audit decrypts secrets.central and outputs metadata."""
@@ -808,6 +985,18 @@ class TestFleetAudit:
 
 
 class TestFleetRecover:
+    @patch("avault.nip44_decrypt")
+    def test_fleet_recover_accepts_vault_repo_root(self, mock_decrypt, tmp_workspace, capsys):
+        avault.AVAULT_DIR.mkdir()
+        avault.CONFIG_FILE.write_text(json.dumps({"agent_npub": "npub1agent"}))
+        avault.NSEC_ENC_FILE.write_text("encrypted-nsec\n")
+        mock_decrypt.return_value = "test-recovered-key"
+        avault.JSON_OUTPUT = True
+        args = Mock(owner_nsec="test-owner-key", repo=str(avault.AVAULT_DIR), full=False)
+        with patch("avault.Keys.parse"), patch("avault.PublicKey.parse"):
+            avault.cmd_fleet_recover(args)
+        assert json.loads(capsys.readouterr().out)["agent_nsec"] == "test-recovered-key"
+
     @patch("avault.nip44_decrypt")
     def test_fleet_recover_nsec(self, mock_decrypt, tmp_workspace, capsys):
         """fleet-recover decrypts agent nsec."""
